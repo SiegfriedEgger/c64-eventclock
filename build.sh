@@ -15,5 +15,5 @@ open("UHR.prg", "wb").write(bytes([0x01, 0x08]) + stub + bytes(3) + code)
 EOF
 
 rm -f uhr.d64
-c1541 -format "uhr,01" d64 uhr.d64 -write UHR.prg UHR
+c1541 -format "uhr,01" d64 uhr.d64 -write UHR.prg uhr
 echo "Fertig: UHR.prg und uhr.d64 (in VICE: Autostart disk image, dann Zeit eingeben)"
