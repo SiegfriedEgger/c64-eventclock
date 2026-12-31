@@ -2,13 +2,31 @@
 ; Ablauf: ZEIT? (hhmm) -> LAUFSCHRIFT? (J/N) -> bis zu 10 Texte -> endloser Lauf
 ; Uhr: grosse Ziffern (6x10 Zeichen, 2x2 Bloecke je Bildpunkt)
 ; Laufschrift: eigener Zeichensatz, jeder Buchstabe 2x2 Zeichen gross
-; Minuten zaehlen aus Bildwechseln (PAL, 50 Hz, 3000 Bilder = 1 Minute).
+; Zeitbasis: Echtzeituhr (TOD) der CIA 1, getaktet aus der Netzfrequenz.
+; Beim Start wird gemessen, ob der TOD-Takt 50 oder 60 Hz hat, und der Teiler
+; passend gesetzt. Damit laeuft die Uhr auf PAL- und NTSC-Geraeten richtig.
+; Kommt kein TOD-Takt (Netzteil ohne 9 V Wechselspannung, defekte CIA), zaehlt
+; die Uhr ersatzweise mit der Jiffy-Uhr des Kernals (60 Hz aus CIA-Timer).
 
 .setcpu "6502"
 
 SCREEN  = $0400
 COLRAM  = $D800
 GETIN   = $FFE4
+JIFFY   = $A2           ; niederwertiges Byte der Jiffy-Uhr (60 Hz)
+TOD10   = $DC08         ; CIA 1: Zehntelsekunden der Echtzeituhr
+TODSEC  = $DC09
+TODMIN  = $DC0A
+TODHR   = $DC0B
+CIA1CRA = $DC0E         ; Bit 7: 1 = TOD-Takt 50 Hz, 0 = 60 Hz
+CIA1CRB = $DC0F         ; Bit 7: 0 = Schreiben stellt die Uhr (nicht den Alarm)
+CIA2TAL = $DD04         ; CIA 2: Timer A und B als Stoppuhr fuer die Messung
+CIA2TAH = $DD05
+CIA2TBL = $DD06
+CIA2TBH = $DD07
+CIA2ICR = $DD0D
+CIA2CRA = $DD0E
+CIA2CRB = $DD0F
 CHARSET = $3000         ; eigener Zeichensatz (VIC-Bank 0)
 TEXTBUF = $3800         ; Laufschrift-Puffer (Bildschirmcodes, 0 = Luecke)
 TEXTMAX = 30            ; Zeichen je Text
@@ -25,8 +43,17 @@ bp:     .res 2          ; Schreibzeiger Puffer
 .segment "BSS"
 hh:       .res 1
 mm:       .res 1
-cnt:      .res 2
-f50:      .res 1
+ss:       .res 1          ; Sekunden 0..59
+tenth:    .res 1          ; Zehntelsekunden 0..9
+lastt:    .res 1          ; letzter gelesener Stand der Taktquelle
+jacc:     .res 1          ; Jiffy-Rest (6 Jiffys = 1 Zehntel)
+newsec:   .res 1          ; 1 = Sekunde hat gewechselt
+newmin:   .res 1          ; 1 = Minute hat gewechselt
+todmode:  .res 1          ; 0 = Jiffy-Uhr, 1 = TOD 50 Hz, 2 = TOD 60 Hz
+ntsc:     .res 1          ; 0 = PAL, 1 = NTSC
+stepf:    .res 1          ; Bilder je Laufschrift-Schritt
+nlo:      .res 1          ; Messwert TOD-Takt (Einheit 256 Systemtakte)
+nhi:      .res 1
 colon_on: .res 1
 wtick:    .res 1
 shift:    .res 1
@@ -62,6 +89,10 @@ start:
         sta $D018
         lda #32
         jsr clear_screen
+        jsr build_charset       ; jetzt schon: nach der Zeiteingabe keine Interruptsperre mehr
+        jsr detect_video
+        jsr tod_init
+        jsr show_base
 
         lda #<s_time
         sta gptr
@@ -126,6 +157,7 @@ hh_ok:
         lda #0
 mm_ok:
         sta mm
+        jsr clock_start         ; ab jetzt laeuft die Zeit, auch waehrend der Texteingabe
 
         ; Laufschrift ja/nein
         lda #<s_lauf
@@ -142,21 +174,20 @@ mm_ok:
         jsr text_input          ; setzt scroll_on=0, wenn kein Text kommt
 no_text:
 
-        jsr build_charset
         lda #$1C                ; Zeichensatz bei $3000, Bildschirm bei $0400
         sta $D018
         lda #0
         jsr clear_screen
 
         lda #0
-        sta cnt
-        sta cnt+1
-        sta f50
         sta wtick
         sta shift
         jsr apply_shift
-        lda #1
-        sta colon_on
+        jsr timekeep
+        lda #0
+        sta newsec
+        sta newmin
+        jsr set_colon
         jsr draw_all
         lda scroll_on
         beq mainloop
@@ -168,58 +199,279 @@ no_text:
 
 mainloop:
         jsr wait_frame
-        inc f50
-        lda f50
-        cmp #50
-        bne no_sec
+        jsr timekeep
+        lda newsec
+        beq no_sec
         lda #0
-        sta f50
-        lda colon_on
-        eor #1
-        sta colon_on
+        sta newsec
+        jsr set_colon           ; Doppelpunkt: gerade Sekunde an, ungerade aus
         jsr draw_colon
 no_sec:
         inc wtick
         lda wtick
-        cmp #12
-        bne no_worker
+        cmp stepf
+        bcc no_worker
         lda #0
         sta wtick
         lda scroll_on
         beq no_worker
         jsr scroll_step
 no_worker:
-        inc cnt
-        bne :+
-        inc cnt+1
-:
-        lda cnt+1
-        cmp #$0B
-        bcc mainloop            ; unter 3000 Bildern
-        bne tick                ; ueber 3000
-        lda cnt
-        cmp #$B8
-        bcc mainloop            ; genau 3000 -> Minute vorbei
-tick:
+        lda newmin
+        beq mainloop
         lda #0
-        sta cnt
-        sta cnt+1
+        sta newmin
+        jsr shift_step
+        jsr draw_all
+        jmp mainloop
+
+; ---------------------------------------------------------------
+; Zeitbasis
+; ---------------------------------------------------------------
+
+; PAL oder NTSC: letzte Rasterzeile vor dem Ruecksprung auf Zeile 0.
+; PAL 311 ($37), NTSC 262 oder 261 ($06, $05). Bestimmt nur das Tempo der Laufschrift.
+detect_video:
+        sei
+dv1:    lda $D012
+dv2:    cmp $D012
+        beq dv2
+        bmi dv1
+        cli
+        ldx #0
+        ldy #12                 ; PAL: 12 Bilder = 0,24 s je Schritt
+        cmp #$20
+        bcs dv3
+        inx
+        ldy #14                 ; NTSC: 14 Bilder = 0,23 s je Schritt
+dv3:    stx ntsc
+        sty stepf
+        rts
+
+; TOD der CIA 1 starten und den Takt messen. Der Teiler steht dabei auf 50 Hz:
+; ein Zehntel dauert dann 5 Netzperioden, also 100 ms bei 50 Hz und 83 ms bei 60 Hz.
+; Gemessen wird mit Timer A/B der CIA 2 in Einheiten von 256 Systemtakten:
+;   60 Hz: 321 (PAL-Quarz) / 333 (NTSC-Quarz)    50 Hz: 385 / 400
+; Ergebnis: todmode = 1 (50 Hz), 2 (60 Hz) oder 0 (kein brauchbarer Takt).
+tod_init:
+        lda #0
+        sta todmode
+        lda CIA1CRB
+        and #$7F                ; Schreiben stellt die Uhr
+        sta CIA1CRB
+        lda CIA1CRA
+        ora #$80                ; Teiler fuer 50 Hz
+        sta CIA1CRA
+        lda #$01                ; Stunde 1 (Stunden werden nicht benutzt); haelt die Uhr an
+        sta TODHR
+        lda #0
+        sta TODMIN
+        sta TODSEC
+        sta TOD10               ; Schreiben der Zehntel startet die Uhr
+
+        jsr wait_tick           ; auf eine Zehntel-Flanke einrasten
+        bcs td_none
+        lda #$7F
+        sta CIA2ICR             ; keine NMI-Quelle der CIA 2 freigeben
+        lda #$FF
+        sta CIA2TAL
+        lda #$00
+        sta CIA2TAH             ; Timer A: 256 Systemtakte je Durchlauf
+        lda #$FF
+        sta CIA2TBL
+        sta CIA2TBH
+        lda #$51                ; Timer B zaehlt Unterlaeufe von Timer A
+        sta CIA2CRB
+        lda #$11                ; Timer A zaehlt Systemtakte
+        sta CIA2CRA
+        jsr wait_tick           ; genau ein Zehntel abwarten
+        php
+        lda #$08                ; beide Timer anhalten (Grundzustand des Kernals)
+        sta CIA2CRA
+        sta CIA2CRB
+        lda CIA2ICR             ; Unterlauf-Merker loeschen
+        plp
+        bcs td_none
+        lda #$FF
+        sec
+        sbc CIA2TBL
+        sta nlo
+        lda #$FF
+        sbc CIA2TBH
+        sta nhi
+        cmp #1                  ; gueltig sind 290..430, also $0122..$01AE
+        bne td_none
+        lda nlo
+        cmp #$22
+        bcc td_none
+        cmp #$AF
+        bcs td_none
+        cmp #$67                ; Grenze 359
+        bcs td_50
+        lda CIA1CRA
+        and #$7F                ; Teiler fuer 60 Hz
+        sta CIA1CRA
+        lda #2
+        sta todmode
+        rts
+td_50:
+        lda #1
+        sta todmode
+td_none:
+        rts
+
+; Wartet, bis die TOD-Zehntel wechseln. C=0: Wechsel, C=1: nichts nach etwa 1 Sekunde
+wait_tick:
+        lda TOD10
+        sta tmp
+        ldx #0
+        ldy #0
+wt1:    lda TOD10
+        cmp tmp
+        bne wt2
+        inx
+        bne wt1
+        iny
+        bne wt1
+        sec
+        rts
+wt2:    clc
+        rts
+
+; Die eingegebene Zeit gilt ab jetzt: Sekunden auf 0, Taktquelle merken
+clock_start:
+        lda #0
+        sta ss
+        sta tenth
+        sta jacc
+        sta newsec
+        sta newmin
+        lda todmode
+        beq cst_j
+        lda TOD10
+        and #$0F
+        sta lastt
+        rts
+cst_j:  lda JIFFY
+        sta lastt
+        rts
+
+; Zeit nachfuehren: vergangene Zehntel seit dem letzten Aufruf holen und
+; ss/mm/hh weiterzaehlen. Muss oefter als alle 0,9 s aufgerufen werden.
+timekeep:
+        lda todmode
+        beq tk_jiffy
+        lda TOD10               ; TOD: Zehntel 0..9, Differenz modulo 10
+        and #$0F
+        tax
+        sec
+        sbc lastt
+        bcs tk_t1
+        adc #10
+tk_t1:  stx lastt
+        jmp tk_add
+tk_jiffy:
+        lda JIFFY               ; Jiffy-Uhr: 6 Jiffys = 1 Zehntel
+        tax
+        sec
+        sbc lastt
+        stx lastt
+        clc
+        adc jacc
+        ldy #0
+tk_j1:  cmp #6
+        bcc tk_j2
+        sbc #6
+        iny
+        bne tk_j1
+tk_j2:  sta jacc
+        tya
+tk_add:
+        tax                     ; X = Zahl der neuen Zehntel
+        beq tk_done
+tk_loop:
+        inc tenth
+        lda tenth
+        cmp #10
+        bcc tk_next
+        lda #0
+        sta tenth
+        lda #1
+        sta newsec
+        inc ss
+        lda ss
+        cmp #60
+        bcc tk_next
+        lda #0
+        sta ss
+        lda #1
+        sta newmin
         inc mm
         lda mm
         cmp #60
-        bcc tickdraw
+        bcc tk_next
         lda #0
         sta mm
         inc hh
         lda hh
         cmp #24
-        bcc tickdraw
+        bcc tk_next
         lda #0
         sta hh
-tickdraw:
-        jsr shift_step
-        jsr draw_all
-        jmp mainloop
+tk_next:
+        dex
+        bne tk_loop
+tk_done:
+        rts
+
+; Tastenabfrage, bei der die Uhr weiterlaeuft. A = Taste (nie 0)
+getkey:
+        jsr timekeep
+        jsr GETIN
+        cmp #0
+        beq getkey
+        rts
+
+; Doppelpunkt aus der Sekunde ableiten
+set_colon:
+        lda ss
+        and #1
+        eor #1
+        sta colon_on
+        rts
+
+; Zeigt waehrend der Eingabe unten an, womit die Uhr laeuft
+show_base:
+        ldx todmode
+        lda basetab_lo,x
+        sta gptr
+        lda basetab_hi,x
+        sta gptr+1
+        lda #<(SCREEN+920)      ; Zeile 23
+        sta rp
+        lda #>(SCREEN+920)
+        sta rp+1
+        jsr puts
+        ldx ntsc
+        lda vidtab_lo,x
+        sta gptr
+        lda vidtab_hi,x
+        sta gptr+1
+        lda #<(SCREEN+960)      ; Zeile 24
+        sta rp
+        lda #>(SCREEN+960)
+        sta rp+1
+        jmp puts
+
+basetab_lo: .byte <s_b0, <s_b1, <s_b2
+basetab_hi: .byte >s_b0, >s_b1, >s_b2
+vidtab_lo:  .byte <s_v0, <s_v1
+vidtab_hi:  .byte >s_v0, >s_v1
+s_b0:   .byte "Zeitbasis: Jiffy-Uhr (kein TOD-Takt)",0
+s_b1:   .byte "Zeitbasis: TOD, Netz 50 Hz",0
+s_b2:   .byte "Zeitbasis: TOD, Netz 60 Hz",0
+s_v0:   .byte "Video: PAL",0
+s_v1:   .byte "Video: NTSC",0
 
 ; ---------------------------------------------------------------
 ; Eingabe der Laufschrift-Texte
@@ -301,9 +553,7 @@ ti_rest:
 ; Zeichensatz: Codes 1..26 = A-Z (Shift-Taste), 27..52 = a-z (ohne Shift),
 ; 53..62 = Satzzeichen (ptab_in), 63 = Punkt, 0 = Leerzeichen. ech = Bildschirmcode fuer die Anzeige.
 ti_key:
-        jsr GETIN
-        cmp #0
-        beq ti_key
+        jsr getkey
         cmp #13
         bne :+
         jmp ti_enter
@@ -494,9 +744,7 @@ ask_gap:
         sta gapv
         sta gapn
 ag1:
-        jsr GETIN
-        cmp #0
-        beq ag1
+        jsr getkey
         cmp #13
         beq ag_done
         cmp #48
@@ -572,9 +820,7 @@ ask_yn:
         jsr puts
         sty tlen
 ay1:
-        jsr GETIN
-        cmp #0
-        beq ay1
+        jsr getkey
         cmp #106                ; j
         beq ayes
         cmp #74                 ; J
@@ -931,16 +1177,15 @@ apply_shift:
         sta $D011
         rts
 
-; Wartet, bis ein neues Bild beginnt (Rasterzeile 0 mit Bit 8 = 0)
+; Wartet, bis ein neues Bild beginnt: erst Rasterzeile >= 256, dann Ruecksprung
+; auf Zeile 0. Das Fenster ist viele Zeilen breit, ein Interrupt verdeckt es nicht.
 wait_frame:
 wf1:
-        lda $D012
-        bne wf1
-        lda $D011
-        bmi wf1
+        bit $D011
+        bpl wf1
 wf2:
-        lda $D012
-        beq wf2
+        bit $D011
+        bmi wf2
         rts
 
 ; A = Zahl (0..99) -> A = Einer, X = Zehner
