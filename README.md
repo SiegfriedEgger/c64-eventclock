@@ -52,3 +52,7 @@ die Zeit läuft ab der Eingabe weiter.
 - Zeichensatz gegen ein Testmuster geprüft; das echte ROM-Bild noch nicht in VICE gesehen.
 - Laufschrift und Texteingabe: im Simulator geprüft, in VICE noch nicht.
 - Arbeiter-Animation: noch nicht umgesetzt.
+
+## Lizenz
+
+MIT, siehe [LICENSE](LICENSE).
