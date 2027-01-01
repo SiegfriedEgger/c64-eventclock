@@ -85,3 +85,7 @@ oder `Jiffy-Uhr (kein TOD-Takt)`, dazu `Video: PAL` oder `Video: NTSC`.
 - Laden von Diskette (`LOAD"UHR",8`) und Wechsel über Mitternacht: in VICE geprüft.
 - Auf echter Hardware noch nicht geprüft.
 - Arbeiter-Animation: noch nicht umgesetzt.
+
+## Lizenz
+
+MIT, siehe [LICENSE](LICENSE).
